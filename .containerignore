@@ -1,0 +1,8 @@
+.git
+.venv
+.cache
+mlx4ocr
+__pycache__
+.pytest_cache
+.ruff_cache
+*.pyc

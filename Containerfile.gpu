@@ -1,0 +1,33 @@
+# OCR Service (Shared PyTorch ROCm 6.4 base: supports both rapidocr-torch GPU and rapidocr-onnx CPU)
+FROM localhost/transcription-rocm:latest
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    HSA_OVERRIDE_GFX_VERSION=10.3.0 \
+    OCR_HOST=0.0.0.0 \
+    OCR_PORT=8766 \
+    OCR_BACKEND=rapidocr-torch \
+    OCR_VARIANT=medium \
+    OCR_IDLE_SECONDS=300 \
+    OCR_MODEL_DIR=/app/models
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgl1 \
+        libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+        rapidocr \
+        onnxruntime \
+        opencv-python-headless
+
+ENV MIOPEN_FIND_MODE=FAST \
+    MIOPEN_LOG_LEVEL=3
+
+WORKDIR /app
+RUN rm -rf /app/asr
+COPY service/src/ /app/src/
+ENV PYTHONPATH=/app/src
+
+EXPOSE 8766
+CMD ["python3", "-m", "ocr_service.app"]

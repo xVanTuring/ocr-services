@@ -24,13 +24,16 @@ from pathlib import Path
 from typing import Annotated
 
 import cv2
-import mlx.core as mx
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, Response
 
-from mlx4ocr import PP_OCRv6
-from mlx4ocr.output import to_paddlex_res
+from ocr_service.backends import (
+    OCRBackend,
+    after_unload_cleanup,
+    default_loader,
+    resolve_backend_name,
+)
 from ocr_service.lazy_model import LazyModel
 
 logger = logging.getLogger(__name__)
@@ -112,7 +115,7 @@ class Worker:
 
     def __init__(
         self,
-        lazy: LazyModel[PP_OCRv6],
+        lazy: LazyModel[OCRBackend],
         store: JobStore,
         idle_seconds: float,
         max_pending: int,
@@ -176,11 +179,16 @@ def decode_image(data: bytes) -> np.ndarray:
     return image
 
 
-def build_result_line(ocr: PP_OCRv6, image: np.ndarray, *, word_boxes: bool) -> tuple[bytes, int]:
+def build_result_line(ocr: object, image: np.ndarray, *, word_boxes: bool) -> tuple[bytes, int]:
     """Return the result JSONL line and the number of recognised text lines."""
     height, width = image.shape[:2]
-    result = ocr.predict(image, char_boxes=word_boxes).result
-    pruned = to_paddlex_res(result, word_boxes=word_boxes)
+    if hasattr(ocr, "predict_pruned"):
+        pruned = ocr.predict_pruned(image, word_boxes=word_boxes)  # type: ignore[attr-defined]
+    else:
+        from mlx4ocr.output import to_paddlex_res
+
+        result = ocr.predict(image, char_boxes=word_boxes).result  # type: ignore[attr-defined]
+        pruned = to_paddlex_res(result, word_boxes=word_boxes)
     pruned["width"] = width
     pruned["height"] = height
     line = {"result": {"ocrResults": [{"prunedResult": pruned}]}}
@@ -236,12 +244,8 @@ load();setInterval(load,3000);
 """
 
 
-def default_loader() -> PP_OCRv6:
-    return PP_OCRv6.from_hub(os.environ.get("OCR_VARIANT", "medium"))
-
-
 def create_app(
-    loader: Callable[[], PP_OCRv6] = default_loader,
+    loader: Callable[[], OCRBackend] = default_loader,
     idle_seconds: float | None = None,
 ) -> FastAPI:
     """Build the app. The model loads on the first request and unloads after ``idle_seconds``.
@@ -252,8 +256,7 @@ def create_app(
         idle_seconds = float(os.environ.get("OCR_IDLE_SECONDS", "300"))
     store = JobStore()
     started_at = time.time()
-    # Freed weights park in MLX's buffer cache; clear it so the memory really goes back.
-    lazy = LazyModel(loader, idle_seconds, after_unload=mx.clear_cache)
+    lazy = LazyModel(loader, idle_seconds, after_unload=after_unload_cleanup)
 
     max_pending = int(os.environ.get("OCR_MAX_PENDING", str(MAX_PENDING)))
     worker = Worker(lazy, store, idle_seconds, max_pending)
@@ -282,7 +285,7 @@ def create_app(
             "queued": sum(job.state in ("pending", "running") for job in jobs),
             "loaded": lazy.loaded,
             "idle_seconds": idle_seconds,
-            "variant": os.environ.get("OCR_VARIANT", "medium"),
+            "variant": f"{os.environ.get('OCR_VARIANT', 'medium')} ({resolve_backend_name()})",
             "uptime_seconds": time.time() - started_at,
             "total": store.total,
             "failed": store.failed,
